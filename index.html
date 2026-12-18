@@ -235,9 +235,9 @@ function toast(msg, isErr) {
    ما انت تختار، وسجلات الخزنة والمخزون مبتتحلش لوحدها أبداً.
    ============================================================ */
 const DKEY = "brand_admin_device_v1";
-const CLOUD = { url: "https://rnlfjgspdiychowyhgep.supabase.co",
-  key: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJubGZqZ3NwZGl5Y2hvd3loZ2VwIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTc1NDk5OTEsImV4cCI6MjExMzEyNTk5MX0.ORvYfQWH42KCYnee_r5Xry6KGn1hUxdSTZsjMxbcaDU",
-  app: "brand_perfume" };
+const CLOUD = { url: "https://hcyvbiddbugqkohosznm.supabase.co",
+  key: "sb_publishable_6xQmz3UVqG9XN4RKBH-kOg_WdKVaq5m",
+  app: "brand_perfume", ver: "3" };
 const COLLS = ["treasury", "suppliers", "materials", "products", "purchases", "production", "sales",
                "expenses", "payments", "moves", "customers", "wholesalers", "branches"];
 const MONEY_COLLS = { materials: 1, products: 1, treasury: 1, moves: 1, purchases: 1, payments: 1, sales: 1, production: 1 };
@@ -256,6 +256,11 @@ function bootDevice() {
           email: "", session: null, base: "", lastSyncAt: 0, conflicts: [] };
   }
   if (!Array.isArray(D.conflicts)) D.conflicts = [];
+  if (D.cloudVer !== CLOUD.ver) {          // نسخة جديدة: نمسح الجلسة والعنوان القديم، والبيانات المحلية تفضل زي ما هي
+    D.session = null; D.url = CLOUD.url; D.anonKey = CLOUD.key;
+    D.base = ""; D.lastPull = ""; D.conflicts = []; D.cloudVer = CLOUD.ver;
+    saveDevice();
+  }
   SYNC.state = D.session ? "idle" : "local";
 }
 
@@ -355,9 +360,9 @@ function localEmptyOrDemo() {
 }
 
 /* --- Supabase --- */
-function apiBase() { let u = String(D.url || "").trim().replace(/\/+$/, ""); if (u && !/^https?:\/\//i.test(u)) u = "https://" + u; return u; }
+function apiBase() { if (D && D.url && D.url !== CLOUD.url) D.url = CLOUD.url; let u = String(D.url || CLOUD.url || "").trim().replace(/\/+$/, ""); if (u && !/^https?:\/\//i.test(u)) u = "https://" + u; return u; }
 function hdrs(extra) {
-  const h = Object.assign({ "apikey": D.anonKey, "Content-Type": "application/json" }, extra || {});
+  const h = Object.assign({ "apikey": D.anonKey || CLOUD.key, "Content-Type": "application/json" }, extra || {});
   if (D.session && D.session.access_token) h["Authorization"] = "Bearer " + D.session.access_token;
   return h;
 }
@@ -404,7 +409,7 @@ async function signIn(email, pass, signUp) {
 
 /* --- المزامنة --- */
 function syncGuard() {
-  if (!D || !D.session || !D.url) return "off";
+  if (!D || !D.session || !(D.url || CLOUD.url)) return "off";
   if (S.demo) return "demo";
   return "";
 }
@@ -516,7 +521,7 @@ function applyLocal(next) {
   saveDevice();
 }
 function scheduleSync() {
-  if (!D || !D.session || !D.url) return;
+  if (!D || !D.session || !(D.url || CLOUD.url)) return;
   clearTimeout(SYNC.timer);
   SYNC.timer = setTimeout(() => syncNow(true), 1400);
 }
@@ -616,7 +621,7 @@ PAGES.sync = () => {
       <div class="row"><div class="thumb">١</div><div class="main"><b>لينك واحد على الجهازين</b><span class="mini">تفتح نفس اللينك من الموبايل والكمبيوتر، وتعمل دخول بنفس الإيميل</span></div></div>
       <div class="row"><div class="thumb">٢</div><div class="main"><b>شغل بدون نت</b><span class="mini">البرنامج بيفضل شغال على الجهاز، وأول ما النت يرجع بيزامن</span></div></div>
       <div class="row"><div class="thumb">٣</div><div class="main"><b>تعارض بيظهرلك</b><span class="mini">لو نفس السجل اتعدل في الجهازين، بيتوقف ويستنى قرارك — مش بيختار لوحده</span></div></div>
-      <div class="row"><div class="thumb">٤</div><div class="main"><b>منفصل عن المطبعة</b><span class="mini">نفس الحساب، بس جدول وبيانات مختلفة تماماً — الأرقام مش بتختلط</span></div></div>
+      <div class="row"><div class="thumb">٤</div><div class="main"><b>منفصل عن المطبعة</b><span class="mini">مشروع قاعدة بيانات منفصل تماماً عن المطبعة — الأرقام مش بتختلط</span></div></div>
     </div></div>
 
   <p class="footer-note">ترياق العود · لوحة إدارة داخلية · مفيش أي اتصال بشوبيفاي أو Vrobo</p>`;
@@ -2451,4 +2456,4 @@ if ("serviceWorker" in navigator && location.protocol.indexOf("http") === 0) {
 }
 </script>
 </body>
-</html>
+  </html>
