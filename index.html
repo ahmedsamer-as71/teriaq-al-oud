@@ -921,6 +921,7 @@ function sheet(title, bodyHTML, onSubmit, submitLabel) {
 function closeSheet() { const m = $("#modal"); m.classList.add("hidden"); m.innerHTML = ""; }
 ACTIONS.closeSheet = closeSheet;
 ACTIONS.go = r => go(r);
+ACTIONS.lockSetup = () => __applockSheet();
 
 function confirmSheet(title, text, label, fn) {
   sheet(title, `<p class="muted" style="margin-bottom:14px">${text}</p>`, () => { closeSheet(); fn(); }, label);
@@ -2056,6 +2057,11 @@ PAGES.settings = () => `
     </div>
     <p class="mini" style="margin-top:9px">النسخة دي بتخزّن على المتصفح اللي فتحتها فيه. لو مسحت بيانات المتصفح أو فتحت الملف من جهاز تاني، مش هتلاقي البيانات — عشان كده صدّر نسخة احتياطية كل فترة.</p></div>
 
+  <div class="card"><div class="card-h"><h3>قفل البرنامج</h3></div>
+    <div class="kv"><span>الحالة</span><b>${__applockStatus()}</b></div>
+    <div class="sheet-f" style="margin-top:10px"><button class="btn sm" data-act="lockSetup">إعداد القفل</button></div>
+    <p class="mini" style="margin-top:8px">قفل بكلمة مرور على الجهاز ده. مش بيوقف المزامنة، ومش بيأثر على النسخ الاحتياطية.</p></div>
+
   <div class="card"><div class="card-h"><h3>افتراضات النسخة التجريبية</h3></div>
     <div class="rows">
       <div class="row"><div class="thumb">١</div><div class="main"><b>تكلفة الوحدة</b><span class="mini">خامات بمتوسط السعر + تعبئة + عمالة + ${pct(S.settings.overheadPct)} مصاريف غير مباشرة</span></div></div>
@@ -2155,16 +2161,532 @@ ACTIONS.wipe = () => confirmSheet("ابدأ من الصفر", "كل البيان
 });
 
 /* ============================================================
+   قفل البرنامج (كلمة مرور محلية) — موديول مستقل
+   بيتحفظ على الجهاز بس: بصمة مشفّرة للباسورد، مش الباسورد نفسه.
+   القفل مش بيلمس المزامنة ولا النسخ الاحتياطية.
+   ============================================================ */
+var __applock = (function () {
+  var ALLOW_ENC = false;  /* وضع التشفير محجوز للمراجعة، مش متنزّل */
+  var APP = "ترياق العود";
+  var T = {bg:"#0e0709",card:"#1d1016",ink:"#f6ede7",muted:"#a9968d",line:"rgba(255,255,255,.12)",primary:"#d9b978",primaryText:"#1a0f14",soft:"rgba(217,185,120,.14)",err:"#ff9a92",errBg:"rgba(226,104,95,.18)",font:"\"Noto Kufi Arabic\",\"Noto Sans Arabic\",system-ui,-apple-system,\"Segoe UI\",sans-serif"};
+
+  var CFG = KEY + '_lock';        /* إعدادات القفل */
+  var SES = KEY + '_lock_ses';    /* علامة الفتح في الجلسة الحالية */
+  var ENC = KEY + '_lock_enc';    /* النسخة المشفّرة من البيانات */
+  var FAILK = KEY + '_lock_fail'; /* المحاولات الغلط */
+  var ITER = 250000;
+  var IDLE = 15 * 60 * 1000;      /* قفل تلقائي بعد 15 دقيقة في الخلفية */
+  var MINLEN = 6;
+
+  var key = null;   /* مفتاح التشفير بعد الفتح */
+  var busy = false;
+
+  /* ---------- تخزين ---------- */
+  function ls(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function lss(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } }
+  function lsd(k) { try { localStorage.removeItem(k); } catch (e) {} }
+  function ssGet(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
+  function ssSet(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
+  function ssDel(k) { try { sessionStorage.removeItem(k); } catch (e) {} }
+
+  function cfg() {
+    try { var c = JSON.parse(ls(CFG) || 'null'); return (c && c.ver === 1 && c.verifier) ? c : null; }
+    catch (e) { return null; }
+  }
+  function saveCfg(c) { lss(CFG, JSON.stringify(c)); }
+  function hasPassword() { return !!cfg(); }
+  function subtleOk() { return !!(window.crypto && window.crypto.subtle && window.crypto.getRandomValues); }
+
+  /* ---------- تشفير ---------- */
+  function b64(u8) { var s = '', i; for (i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]); return btoa(s); }
+  function ub64(s) { var b = atob(s), u = new Uint8Array(b.length), i; for (i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
+
+  function derive(pass, saltB64, iter) {
+    var enc = new TextEncoder();
+    return crypto.subtle.importKey('raw', enc.encode(pass), { name: 'PBKDF2' }, false, ['deriveKey'])
+      .then(function (km) {
+        return crypto.subtle.deriveKey(
+          { name: 'PBKDF2', salt: ub64(saltB64), iterations: iter || ITER, hash: 'SHA-256' },
+          km, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+      });
+  }
+  function encText(k, text) {
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, k, new TextEncoder().encode(text))
+      .then(function (ct) { return { iv: b64(iv), ct: b64(new Uint8Array(ct)) }; });
+  }
+  function decText(k, box) {
+    return crypto.subtle.decrypt({ name: 'AES-GCM', iv: ub64(box.iv) }, k, ub64(box.ct))
+      .then(function (pt) { return new TextDecoder().decode(pt); });
+  }
+  function verifierText(salt) { return 'applock|' + APP + '|' + salt; }
+
+  function setPassword(pass, withEnc) {
+    var salt = b64(crypto.getRandomValues(new Uint8Array(16)));
+    return derive(pass, salt, ITER).then(function (k) {
+      return encText(k, verifierText(salt)).then(function (ver) {
+        saveCfg({ ver: 1, salt: salt, iter: ITER, verifier: ver, enc: !!withEnc, at: new Date().toISOString() });
+        key = k;
+        return k;
+      });
+    });
+  }
+  function checkPassword(pass, c) {
+    return derive(pass, c.salt, c.iter).then(function (k) {
+      return decText(k, c.verifier).then(function (txt) {
+        return txt === verifierText(c.salt) ? k : null;
+      }).catch(function () { return null; });
+    });
+  }
+
+  /* ---------- تشفير البيانات على الجهاز ---------- */
+  function seal(k) {
+    var raw = ls(KEY);
+    if (raw == null) return Promise.resolve(true);
+    return encText(k, raw).then(function (box) {
+      box.v = 1;
+      if (!lss(ENC, JSON.stringify(box))) return false;
+      lsd(KEY);
+      return true;
+    });
+  }
+  function unseal(k) {
+    var box = null;
+    try { box = JSON.parse(ls(ENC) || 'null'); } catch (e) { box = null; }
+    if (!box || !box.ct) return Promise.resolve(true);
+    /* لو فيه نسخة عادية، هي الأحدث — النسخة المشفّرة بقت قديمة */
+    if (ls(KEY) != null) { lsd(ENC); return Promise.resolve(true); }
+    return decText(k, box).then(function (raw) {
+      if (!lss(KEY, raw)) return false;
+      lsd(ENC);
+      return true;
+    });
+  }
+  function sealSoon() {
+    var c = cfg();
+    if (!c || !c.enc || !key) return;
+    seal(key).catch(function () {});
+  }
+
+  /* ---------- المحاولات الغلط ---------- */
+  function failState() {
+    try { var f = JSON.parse(ls(FAILK) || 'null'); if (f && typeof f.n === 'number') return f; } catch (e) {}
+    return { n: 0, until: 0 };
+  }
+  function noteFail() {
+    var f = failState(); f.n++;
+    if (f.n >= 5) f.until = Date.now() + Math.min(15 * 60 * 1000, 30000 * Math.pow(2, f.n - 5));
+    lss(FAILK, JSON.stringify(f));
+    return f;
+  }
+  function clearFails() { lsd(FAILK); }
+
+  /* ---------- ستايل ---------- */
+  function ensureCss() {
+    if (document.getElementById('__applock_css')) return;
+    var st = document.createElement('style');
+    st.id = '__applock_css';
+    st.textContent =
+      '.alk-back{position:fixed;inset:0;z-index:99999;background:' + T.bg + ';color:' + T.ink +
+      ';display:flex;align-items:center;justify-content:center;padding:22px;font-family:' + T.font + ';overflow:auto}' +
+      '.alk-card{width:100%;max-width:420px;background:' + T.card + ';border:1px solid ' + T.line + ';border-radius:18px;padding:22px 20px 18px;box-shadow:0 18px 50px -22px rgba(0,0,0,.45)}' +
+      '.alk-ic{width:56px;height:56px;border-radius:16px;margin:0 auto 12px;display:flex;align-items:center;justify-content:center;background:' + T.soft + ';color:' + T.primary + ';font-size:26px}' +
+      '.alk-h{font-size:19px;font-weight:800;text-align:center;margin:0 0 4px}' +
+      '.alk-app{text-align:center;font-size:12.5px;color:' + T.muted + ';margin-bottom:16px}' +
+      '.alk-l{display:block;font-size:12.5px;color:' + T.muted + ';margin:12px 0 6px;font-weight:700}' +
+      '.alk-i{width:100%;box-sizing:border-box;padding:12px 13px;border-radius:12px;border:1.5px solid ' + T.line +
+      ';background:' + T.bg + ';color:' + T.ink + ';font-size:16px;font-family:inherit;direction:ltr;text-align:left}' +
+      '.alk-i:focus{outline:none;border-color:' + T.primary + '}' +
+      '.alk-b{width:100%;box-sizing:border-box;margin-top:16px;padding:13px;border:0;border-radius:12px;background:' +
+      T.primary + ';color:' + T.primaryText + ';font-size:15.5px;font-weight:800;font-family:inherit;cursor:pointer}' +
+      '.alk-b:disabled{opacity:.55}' +
+      '.alk-g{width:100%;box-sizing:border-box;margin-top:9px;padding:12px;border:1px solid ' + T.line + ';border-radius:12px;background:transparent;color:' + T.ink + ';font-size:14.5px;font-weight:700;font-family:inherit;cursor:pointer}' +
+      '.alk-err{display:none;margin-top:12px;padding:10px 12px;border-radius:10px;background:' + T.errBg + ';color:' + T.err + ';font-size:13px;font-weight:700;line-height:1.5}' +
+      '.alk-note{margin-top:14px;font-size:12px;line-height:1.65;color:' + T.muted + '}' +
+      '.alk-note b{color:' + T.ink + '}' +
+      '.alk-link{margin-top:12px;text-align:center;font-size:12.5px;color:' + T.primary + ';text-decoration:underline;cursor:pointer}' +
+      '.alk-opt{display:block;border:1.5px solid ' + T.line + ';border-radius:12px;padding:11px 12px;margin-top:8px;cursor:pointer}' +
+      '.alk-opt.on{border-color:' + T.primary + ';background:' + T.soft + '}' +
+      '.alk-opt b{display:block;font-size:14px;margin-bottom:3px}' +
+      '.alk-opt span{display:block;font-size:11.5px;line-height:1.55;color:' + T.muted + '}' +
+      '.alk-opt input{display:none}' +
+      '.alk-spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,255,255,.45);border-top-color:#fff;border-radius:50%;animation:alkr .7s linear infinite;vertical-align:-2px;margin-inline-end:7px}' +
+      '@keyframes alkr{to{transform:rotate(360deg)}}';
+    document.head.appendChild(st);
+  }
+
+  function el(tag, cls, html) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (html != null) n.innerHTML = html;
+    return n;
+  }
+  function lockIcon() {
+    return '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10.5" width="16" height="10.5" rx="2.4"/><path d="M8 10.5V7.6a4 4 0 0 1 8 0v2.9"/></svg>';
+  }
+
+  /* ---------- شاشة القفل ---------- */
+  function showLock(start) {
+    ensureCss();
+    var back = el('div', 'alk-back');
+    var card = el('div', 'alk-card');
+    card.innerHTML =
+      '<div class="alk-ic">' + lockIcon() + '</div>' +
+      '<div class="alk-h">البرنامج مقفول</div>' +
+      '<div class="alk-app">' + APP + '</div>' +
+      '<label class="alk-l" for="alkPass">الباسورد</label>' +
+      '<input class="alk-i" id="alkPass" type="password" dir="ltr" autocomplete="current-password" />' +
+      '<div class="alk-err" id="alkErr"></div>' +
+      '<button class="alk-b" id="alkGo" type="button">فتح</button>' +
+      '<div class="alk-link" id="alkHelp">نسيت الباسورد؟</div>' +
+      '<div class="alk-note" id="alkHelpTxt" style="display:none">' +
+        'مفيش استرجاع للباسورد من هنا، ومفيش كلمة سر احتياطية. لو نسيته، البرنامج مش هيتفتح على الجهاز ده. ' +
+        'الأول استرجع آخر نسخة احتياطية عندك، أو أي نسخة متزامنة على السحابة — هما هيفضلوا زي ما هما. ' +
+        '<b>ما تمسحش بيانات المتصفح ولا تشيل التطبيق كأول خطوة</b>: ده بيمسح الشغل اللي على الجهاز، وأي شغل لسه ما اتزامنش ممكن يضيع.' +
+      '</div>' +
+      '<div class="alk-note" style="text-align:center;margin-top:14px">' +
+        'القفل ده على الجهاز ده بس · المزامنة بتبدأ بعد الفتح' +
+      '</div>';
+    back.appendChild(card);
+    document.body.appendChild(back);
+
+    var inp = card.querySelector('#alkPass');
+    var btn = card.querySelector('#alkGo');
+    var err = card.querySelector('#alkErr');
+    var help = card.querySelector('#alkHelp');
+    var helpTxt = card.querySelector('#alkHelpTxt');
+
+    function showErr(msg) { err.textContent = msg; err.style.display = 'block'; }
+    function hideErr() { err.style.display = 'none'; }
+
+    if (!subtleOk()) {
+      showErr('المتصفح ده مش بيسمح بالقفل من غير اتصال آمن. افتح البرنامج من لينكه أو من الأيقونة المثبّتة.');
+      btn.disabled = true;
+    }
+
+    function attempt() {
+      if (busy) return;
+      var pass = inp.value || '';
+      if (!pass) { showErr('اكتب الباسورد.'); return; }
+      var f = failState();
+      if (f.until && Date.now() < f.until) {
+        showErr('محاولات كتير غلط. استنى ' + Math.ceil((f.until - Date.now()) / 1000) + ' ثانية وجرّب تاني.');
+        return;
+      }
+      var c = cfg();
+      busy = true; hideErr();
+      btn.disabled = true; btn.innerHTML = '<span class="alk-spin"></span>بيفتح…';
+      checkPassword(pass, c).then(function (k) {
+        if (!k) {
+          busy = false; btn.disabled = false; btn.textContent = 'فتح';
+          inp.value = ''; inp.focus();
+          var nf = noteFail();
+          showErr(nf.until && Date.now() < nf.until
+            ? 'الباسورد غلط. استنى ' + Math.ceil((nf.until - Date.now()) / 1000) + ' ثانية قبل ما تجرّب تاني.'
+            : 'الباسورد غلط. جرّب تاني.');
+          return;
+        }
+        key = k;
+        var after = (c.enc ? unseal(k) : Promise.resolve(true));
+        after.then(function (ok) {
+          if (!ok) throw new Error('unseal');
+          clearFails();
+          ssSet(SES, '1');
+          back.parentNode && back.parentNode.removeChild(back);
+          busy = false;
+          start();
+        }).catch(function () {
+          key = null;
+          busy = false; btn.disabled = false; btn.textContent = 'فتح';
+          showErr('الباسورد صح بس البيانات المشفّرة مش بتتفتح. لو عندك نسخة احتياطية حديثة، استرجعها.');
+        });
+      }).catch(function () {
+        busy = false; btn.disabled = false; btn.textContent = 'فتح';
+        showErr('حصل خطأ في القفل. جرّب تاني.');
+      });
+    }
+
+    btn.addEventListener('click', attempt);
+    inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); attempt(); } });
+    help.addEventListener('click', function () {
+      helpTxt.style.display = helpTxt.style.display === 'none' ? 'block' : 'none';
+    });
+    setTimeout(function () { try { inp.focus(); } catch (e) {} }, 80);
+  }
+
+  /* ---------- شاشة الإعداد والإدارة ---------- */
+  function sheet() {
+    ensureCss();
+    var existing = document.querySelector('.alk-back');
+    if (existing) existing.parentNode.removeChild(existing);
+
+    var c = cfg();
+    var back = el('div', 'alk-back');
+    var card = el('div', 'alk-card');
+    back.appendChild(card);
+    document.body.appendChild(back);
+    back.addEventListener('click', function (e) { if (e.target === back) close(); });
+    function close() { if (back.parentNode) back.parentNode.removeChild(back); if (typeof __applockOnClose === 'function') __applockOnClose(); }
+
+    if (!c) {
+      card.innerHTML =
+        '<div class="alk-h" style="text-align:right">قفل البرنامج</div>' +
+        '<div class="alk-note" style="margin-top:6px">الباسورد ده بيمنع فتح البرنامج على الجهاز ده. مش بيتحفظ زي ما هو ومش بيتبعت لأي مكان. ' +
+        'مش بيغيّر باسورد المزامنة، ومش بيأثر على النسخ الاحتياطية.</div>' +
+        (ALLOW_ENC ?
+          '<label class="alk-l">مستوى الحماية</label>' +
+          '<label class="alk-opt on" id="alkOpt1"><input type="radio" name="alkLvl" value="1" checked><b>قفل عادي</b>' +
+            '<span>البرنامج مش هيفتح غير بالباسورد. البيانات المحفوظة على الجهاز مش مشفّرة.</span></label>' +
+          '<label class="alk-opt" id="alkOpt2"><input type="radio" name="alkLvl" value="2"><b>قفل + تشفير البيانات على الجهاز</b>' +
+            '<span>زي القفل العادي، وكمان البيانات المحفوظة بتتشفّر لما البرنامج يتقفل. لو نسيت الباسورد، النسخة اللي على الجهاز مش هتتفتح.</span></label>'
+          :
+          '<label class="alk-l">الحماية</label>' +
+          '<div class="alk-note" style="margin-top:0">البرنامج مش هيفتح غير بالباسورد. القفل بيمنع الفتح، مش بيشفّر الملف اللي على الجهاز.</div>') +
+        '<label class="alk-l" for="alkP1">الباسورد (' + MINLEN + ' حروف على الأقل)</label>' +
+        '<input class="alk-i" id="alkP1" type="password" dir="ltr" autocomplete="new-password" />' +
+        '<label class="alk-l" for="alkP2">تأكيد الباسورد</label>' +
+        '<input class="alk-i" id="alkP2" type="password" dir="ltr" autocomplete="new-password" />' +
+        '<div class="alk-err" id="alkErr"></div>' +
+        '<button class="alk-b" id="alkSave" type="button">تفعيل القفل</button>' +
+        '<button class="alk-g" id="alkCancel" type="button">إلغاء</button>' +
+        '<div class="alk-note">بعد التفعيل هنقفل البرنامج مرة، عشان تتأكد إنك فاكره. ' +
+        'ولو سبت البرنامج في الخلفية أكتر من ربع ساعة، هيقفل لوحده. ' +
+        'ولو بتستخدم البرنامج على جهاز تاني، اعمل قفل عليه كمان.</div>';
+
+      var o1 = card.querySelector('#alkOpt1'), o2 = card.querySelector('#alkOpt2');
+      function pick() {
+        if (o1) o1.className = 'alk-opt' + (o1.querySelector('input').checked ? ' on' : '');
+        if (o2) o2.className = 'alk-opt' + (o2.querySelector('input').checked ? ' on' : '');
+      }
+      if (o1) o1.addEventListener('click', function () { o1.querySelector('input').checked = true; pick(); });
+      if (o2) o2.addEventListener('click', function () { o2.querySelector('input').checked = true; pick(); });
+      card.querySelector('#alkCancel').addEventListener('click', close);
+
+      var err = card.querySelector('#alkErr'), save = card.querySelector('#alkSave');
+      function bad(m) { err.textContent = m; err.style.display = 'block'; }
+      save.addEventListener('click', function () {
+        if (busy) return;
+        if (!subtleOk()) { bad('القفل محتاج البرنامج يتفتح من لينك آمن (https) أو من الأيقونة المثبّتة على الموبايل.'); return; }
+        var p1 = card.querySelector('#alkP1').value || '';
+        var p2 = card.querySelector('#alkP2').value || '';
+        var withEnc = ALLOW_ENC && !!o2 && o2.querySelector('input').checked;
+        err.style.display = 'none';
+        if (p1.length < MINLEN) { bad('الباسورد لازم ' + MINLEN + ' حروف على الأقل.'); return; }
+        if (p1 !== p2) { bad('الباسوردين مش زي بعض.'); return; }
+        busy = true; save.disabled = true; save.innerHTML = '<span class="alk-spin"></span>بيتحفظ…';
+        setPassword(p1, withEnc).then(function (k) {
+          busy = false;
+          card.innerHTML =
+            '<div class="alk-ic">' + lockIcon() + '</div>' +
+            '<div class="alk-h">القفل اتفعّل</div>' +
+            '<div class="alk-app">' + APP + '</div>' +
+            '<div class="alk-note" style="text-align:center">' + (withEnc ? 'قفل + تشفير البيانات على الجهاز' : 'قفل عادي') + '</div>' +
+            '<div class="alk-note" style="text-align:center">هنقفل البرنامج دلوقتي. افتحه بالباسورد اللي اخترته عشان تتأكد إنك فاكره.</div>' +
+            '<button class="alk-b" id="alkNow" type="button">اقفل دلوقتي</button>';
+          card.querySelector('#alkNow').addEventListener('click', function () { lockNow(); });
+          setTimeout(function () { lockNow(); }, 1400);
+        }).catch(function () {
+          busy = false; save.disabled = false; save.textContent = 'تفعيل القفل';
+          bad('مش قادر أحفظ القفل على الجهاز ده.');
+        });
+      });
+      return;
+    }
+
+    /* إدارة قفل موجود */
+    card.innerHTML =
+      '<div class="alk-h" style="text-align:right">قفل البرنامج</div>' +
+      '<div class="alk-note" style="margin-top:6px">القفل مفعّل · <b>' + (c.enc ? 'قفل + تشفير البيانات على الجهاز' : 'قفل عادي') + '</b><br>' +
+        'اتعمل في ' + fmtDay(c.at) + ' · على الجهاز ده بس</div>' +
+      '<div class="alk-err" id="alkErr"></div>' +
+      '<button class="alk-b" id="alkLockNow" type="button">اقفل دلوقتي</button>' +
+      '<button class="alk-g" id="alkChg" type="button">تغيير الباسورد</button>' +
+      (ALLOW_ENC ? '<button class="alk-g" id="alkEnc" type="button">' + (c.enc ? 'إيقاف تشفير البيانات على الجهاز' : 'تشغيل تشفير البيانات على الجهاز') + '</button>' : '') +
+      '<button class="alk-g" id="alkOff" type="button" style="color:' + T.err + '">إلغاء القفل</button>' +
+      '<button class="alk-g" id="alkCancel2" type="button">رجوع</button>' +
+      '<div class="alk-note">القفل ده على الجهاز ده بس. لو بتستخدم البرنامج على جهاز تاني، اعمل قفل عليه كمان. ' +
+      'النسخ الاحتياطية والمزامنة زي ما هي.</div>';
+
+    var err2 = card.querySelector('#alkErr');
+    function bad2(m) { err2.textContent = m; err2.style.display = 'block'; }
+    function clear2() { err2.style.display = 'none'; }
+
+    card.querySelector('#alkCancel2').addEventListener('click', close);
+    card.querySelector('#alkLockNow').addEventListener('click', function () { lockNow(); });
+
+    card.querySelector('#alkChg').addEventListener('click', function () { askPassword('تغيير الباسورد', changeFlow); });
+    if (ALLOW_ENC) card.querySelector('#alkEnc').addEventListener('click', function () { askPassword(c.enc ? 'إيقاف التشفير' : 'تشغيل التشفير', encFlow); });
+    card.querySelector('#alkOff').addEventListener('click', function () { askPassword('إلغاء القفل', removeFlow); });
+
+    function askPassword(title, next) {
+      card.innerHTML =
+        '<div class="alk-h" style="text-align:right">' + title + '</div>' +
+        '<label class="alk-l" for="alkOld">الباسورد الحالي</label>' +
+        '<input class="alk-i" id="alkOld" type="password" dir="ltr" autocomplete="current-password" />' +
+        '<div class="alk-err" id="alkErr3"></div>' +
+        '<button class="alk-b" id="alkOk" type="button">متابعة</button>' +
+        '<button class="alk-g" id="alkBack" type="button">رجوع</button>';
+      var e3 = card.querySelector('#alkErr3'), ok = card.querySelector('#alkOk');
+      card.querySelector('#alkBack').addEventListener('click', sheet);
+      ok.addEventListener('click', function () {
+        if (busy) return;
+        var p = card.querySelector('#alkOld').value || '';
+        busy = true; ok.disabled = true; ok.innerHTML = '<span class="alk-spin"></span>بيتحقق…';
+        checkPassword(p, cfg()).then(function (k) {
+          busy = false;
+          if (!k) { ok.disabled = false; ok.textContent = 'متابعة'; e3.textContent = 'الباسورد غلط.'; e3.style.display = 'block'; return; }
+          next(k);
+        }).catch(function () { busy = false; ok.disabled = false; ok.textContent = 'متابعة'; e3.textContent = 'حصل خطأ. جرّب تاني.'; e3.style.display = 'block'; });
+      });
+    }
+
+    function changeFlow(oldKey) {
+      card.innerHTML =
+        '<div class="alk-h" style="text-align:right">باسورد جديد</div>' +
+        '<label class="alk-l" for="alkN1">الباسورد الجديد</label>' +
+        '<input class="alk-i" id="alkN1" type="password" dir="ltr" autocomplete="new-password" />' +
+        '<label class="alk-l" for="alkN2">تأكيد الباسورد</label>' +
+        '<input class="alk-i" id="alkN2" type="password" dir="ltr" autocomplete="new-password" />' +
+        '<div class="alk-err" id="alkErr4"></div>' +
+        '<button class="alk-b" id="alkSet" type="button">حفظ الباسورد</button>' +
+        '<button class="alk-g" id="alkBack2" type="button">رجوع</button>';
+      var e4 = card.querySelector('#alkErr4'), set = card.querySelector('#alkSet');
+      card.querySelector('#alkBack2').addEventListener('click', sheet);
+      set.addEventListener('click', function () {
+        var p1 = card.querySelector('#alkN1').value || '', p2 = card.querySelector('#alkN2').value || '';
+        e4.style.display = 'none';
+        if (p1.length < MINLEN) { e4.textContent = 'الباسورد لازم ' + MINLEN + ' حروف على الأقل.'; e4.style.display = 'block'; return; }
+        if (p1 !== p2) { e4.textContent = 'الباسوردين مش زي بعض.'; e4.style.display = 'block'; return; }
+        set.disabled = true; set.innerHTML = '<span class="alk-spin"></span>بيتحفظ…';
+        var cur = cfg();
+        /* لو فيه نسخة مشفّرة قديمة، نفكها بالمفتاح الحالي الأول */
+        var pre = (cur.enc && ls(ENC) != null) ? unseal(oldKey) : Promise.resolve(true);
+        pre.then(function () { return setPassword(p1, cur.enc); }).then(function (k) {
+          if (cur.enc) { return seal(k); }
+          return true;
+        }).then(function () { done('اتغيّر الباسورد'); }).catch(function () {
+          set.disabled = false; set.textContent = 'حفظ الباسورد';
+          e4.textContent = 'مش قادر أحفظ الباسورد.'; e4.style.display = 'block';
+        });
+      });
+    }
+
+    function encFlow(k) {
+      var cur = cfg();
+      if (cur.enc) {
+        /* إيقاف التشفير: نفك أي نسخة مشفّرة عشان البيانات تفضل مقروءة */
+        unseal(k).then(function (ok) {
+          if (!ok) throw new Error('unseal');
+          cur.enc = false; saveCfg(cur); key = k;
+          done('اتوقف تشفير البيانات على الجهاز');
+        }).catch(function () { bad2('مش قادر أوقف التشفير دلوقتي.'); sheet(); });
+      } else {
+        cur.enc = true; saveCfg(cur); key = k;
+        seal(k).then(function () { done('اتشغّل تشفير البيانات على الجهاز'); })
+          .catch(function () { bad2('مش قادر أشغّل التشفير دلوقتي.'); sheet(); });
+      }
+    }
+
+    function removeFlow(k) {
+      var cur = cfg();
+      var pre = (cur.enc && ls(ENC) != null) ? unseal(k) : Promise.resolve(true);
+      pre.then(function () {
+        lsd(CFG); lsd(ENC); lsd(FAILK); ssDel(SES); key = null;
+        done('اتلغى القفل');
+      }).catch(function () { bad2('مش قادر ألغي القفل دلوقتي.'); sheet(); });
+    }
+
+    function done(msg) {
+      card.innerHTML =
+        '<div class="alk-ic">' + lockIcon() + '</div>' +
+        '<div class="alk-h">' + msg + '</div>' +
+        '<button class="alk-b" id="alkFin" type="button">تمام</button>';
+      card.querySelector('#alkFin').addEventListener('click', function () {
+        if (back.parentNode) back.parentNode.removeChild(back);
+        if (typeof __applockOnClose === 'function') __applockOnClose();
+        try { location.reload(); } catch (e) {}
+      });
+    }
+  }
+
+  /* ---------- القفل الفوري ---------- */
+  function lockNow() {
+    var c = cfg();
+    ssDel(SES);
+    signalLock();
+    if (c && c.enc && key) {
+      seal(key).then(function () { location.reload(); }, function () { location.reload(); });
+      return;
+    }
+    location.reload();
+  }
+
+  /* ---------- البوابة ---------- */
+  function isSealed() { return (ls(ENC) != null && ls(KEY) == null); }
+  function gate(start) {
+    var c = cfg();
+    if (!c) { start(); return; }
+    /* لو البيانات متشفّرة ومفيش نسخة عادية، لازم الباسورد حتى لو الجلسة مفتوحة */
+    if (ssGet(SES) === '1' && !isSealed()) { start(); return; }
+    showLock(start);
+  }
+
+  var MONTHS = ['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
+  function fmtDay(iso) {
+    var d = new Date(String(iso || ''));
+    if (isNaN(d.getTime())) return '';
+    return d.getDate() + ' ' + MONTHS[d.getMonth()] + ' ' + d.getFullYear();
+  }
+
+  function statusText() {
+    var c = cfg();
+    if (!c) return 'مش مفعّل';
+    return c.enc ? 'مقفول + مشفّر' : 'مقفول';
+  }
+
+  /* قفل تلقائي بعد فترة في الخلفية */
+  var hidAt = 0;
+  /* إشارة القفل بتوصل لبقية التابات المفتوحة على نفس الجهاز */
+  var SIGNAL = KEY + '_lock_signal';
+  function signalLock() { lss(SIGNAL, Date.now() + '-' + Math.random()); }
+  window.addEventListener('storage', function (e) {
+    if (e.key !== SIGNAL || !e.newValue) return;
+    if (!cfg()) return;
+    ssDel(SES);
+    try { document.documentElement.style.visibility = 'hidden'; } catch (err) {}
+    location.reload();
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'hidden') { hidAt = Date.now(); }
+    else if (hidAt && Date.now() - hidAt > IDLE && cfg()) { lockNow(); }
+  });
+  window.addEventListener('pagehide', sealSoon);
+
+  return { gate: gate, sheet: sheet, lockNow: lockNow, statusText: statusText, hasPassword: hasPassword, cfg: cfg, seal: seal, unseal: unseal };
+})();
+
+function __applockGate(start) { __applock.gate(start); }
+function __applockSheet() { __applock.sheet(); }
+function __applockStatus() { return __applock.statusText(); }
+/* مرجع للتشخيص والاختبار، زي window.__alsamir */
+try { window.__applock = __applock; } catch (e) {}
+
+/* ============================================================
    INIT
    ============================================================ */
-boot();
-initSync();
-installSyncUI();
-const startRoute = (location.hash || "").replace(/^#\/?/, "");
-route = PAGES[startRoute] ? startRoute : "home";
-render();
-$("#btnSettings").addEventListener("click", () => go("settings"));
-$("#btnBackup").addEventListener("click", exportJSON);
+/* القفل بيتحقق الأول: مفيش تحميل ولا رسم للبيانات قبل الباسورد */
+function __appStart() {
+  boot();
+  initSync();
+  installSyncUI();
+  const startRoute = (location.hash || "").replace(/^#\/?/, "");
+  route = PAGES[startRoute] ? startRoute : "home";
+  render();
+  $("#btnSettings").addEventListener("click", () => go("settings"));
+  $("#btnBackup").addEventListener("click", exportJSON);
+}
+window.__applockOnClose = function () { try { render(); } catch (e) {} };
+__applockGate(__appStart);
 
 /* ============================================================
    SELF TEST (only with ?selftest)
@@ -2448,7 +2970,7 @@ function runSelfTest() {
   document.body.appendChild(box);
   document.title = "TESTS " + pass + " pass " + fail + " fail";
 }
-if (location.search.indexOf("selftest") >= 0) runSelfTest();
+if (location.search.indexOf("selftest") >= 0 && !__applock.hasPassword()) runSelfTest();
 </script>
 <script>
 if ("serviceWorker" in navigator && location.protocol.indexOf("http") === 0) {
