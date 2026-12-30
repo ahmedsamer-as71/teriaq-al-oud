@@ -3049,3 +3049,39 @@ if ("serviceWorker" in navigator && location.protocol.indexOf("http") === 0) {
 </script>
 </body>
   </html>
+
+<script>
+/* رابط الدعوة / استعادة الباسورد: بيشتغل بس لما الصفحة تتفتح بالتوكنز، ومش بيلمس أي حاجة تانية */
+(function(){
+  var h = location.hash || "";
+  if (h.indexOf("access_token=") < 0) return;
+  var p = new URLSearchParams(h.replace(/^#/, ""));
+  var at = p.get("access_token"); if (!at) return;
+  var rt = p.get("refresh_token") || "";
+  try { history.replaceState(null, "", location.pathname + location.search); } catch (e) {}
+  D.url = CLOUD.url; D.anonKey = CLOUD.key;
+  D.session = { access_token: at, refresh_token: rt, user_id: "", email: "" };
+  D.mode = "cloud"; saveDevice();
+  fetch(apiBase() + "/auth/v1/user", { cache: "no-store", headers: hdrs() })
+    .then(function(r){ return r.json(); })
+    .then(function(u){ if (u && u.id) { D.session.user_id = u.id; D.session.email = u.email || ""; D.email = u.email || ""; saveDevice(); } })
+    .catch(function(){})
+    .then(function(){
+      try { render(); } catch (e) {}
+      sheet("حط باسورد لحسابك",
+        '<p class="muted" style="margin-bottom:12px">اختار باسورد للدخول على البرنامج من أي جهاز — ٦ حروف على الأقل.</p>' +
+        '<label class="f"><span>الباسورد</span><input type="password" name="p1" autocomplete="new-password"></label>' +
+        '<label class="f"><span>تأكيد الباسورد</span><input type="password" name="p2" autocomplete="new-password"></label>',
+        function(fd){
+          var p1 = String(fd.get("p1") || ""), p2 = String(fd.get("p2") || "");
+          if (p1.length < 6) throw new Error("الباسورد لازم ٦ حروف على الأقل");
+          if (p1 !== p2) throw new Error("الباسوردين مش زي بعض");
+          sb("/auth/v1/user", { method: "PUT", body: JSON.stringify({ password: p1 }) }).then(function(r){
+            if (r.status >= 400) { toast((r.body && (r.body.msg || r.body.message)) || "مش عارف أحفظ الباسورد", true); return; }
+            closeSheet(); toast("تمام — الحساب جاهز"); render();
+            try { syncNow(false); } catch (e) {}
+          }).catch(function(e){ toast((e && e.message) || "مش قادر أوصل للسيرفر", true); });
+        }, "حفظ");
+    });
+})();
+</script>
