@@ -188,7 +188,7 @@ select{appearance:none; background-image:linear-gradient(45deg,transparent 50%,v
    Data lives in this browser only (localStorage). No network.
    ============================================================ */
 const KEY = "brand_admin_v1";
-const APP_VERSION = "trial-1.0";
+const APP_VERSION = "trial-1.1";
 
 /* ---------- tiny helpers ---------- */
 const $  = (s, r = document) => r.querySelector(s);
@@ -930,6 +930,18 @@ function confirmSheet(title, text, label, fn) {
 /* options helpers */
 function matOptions(sel) { return S.materials.map(m => `<option value="${m.id}" ${m.id === sel ? "selected" : ""}>${esc(m.name)} (${esc(m.unit)})</option>`).join(""); }
 function prodOptions(sel) { return S.products.map(p => `<option value="${p.id}" ${p.id === sel ? "selected" : ""}>${esc(p.name)}</option>`).join(""); }
+function normName(s) {
+  return String(s == null ? "" : s)
+    .replace(/[\u064B-\u0652\u0670\u0640]/g, "")
+    .replace(/[\u0623\u0625\u0622\u0671]/g, "\u0627")
+    .replace(/\u0649/g, "\u064A").replace(/\u0629/g, "\u0647")
+    .replace(/\s+/g, " ").trim().toLowerCase();
+}
+function findProductByName(name) {
+  const n = normName(name);
+  if (!n) return null;
+  return S.products.find(p => normName(p.name) === n) || null;
+}
 function supOptions(sel) { return S.suppliers.map(s => `<option value="${s.id}" ${s.id === sel ? "selected" : ""}>${esc(s.name)}</option>`).join(""); }
 function secOptions(sel) { return S.treasury.map(t => `<option value="${t.id}" ${t.id === sel ? "selected" : ""}>${esc(t.name)} — ${money(sectionBalance(t.id))}</option>`).join(""); }
 
@@ -1050,6 +1062,7 @@ PAGES.cost = () => {
       <div class="sheet-f" style="margin-top:12px">
         <button class="btn sm" data-act="costDetail" data-id="${p.id}">تفصيل التكلفة</button>
         <button class="btn sm ghost" data-act="costBatch" data-id="${p.id}">تكلفة دفعة</button>
+        <button class="btn sm ghost" data-act="editProduct" data-id="${p.id}">تعديل</button>
       </div>
     </div>`;
   }).join("");
@@ -1370,15 +1383,39 @@ PAGES.fin = () => `
   </div></div>
   <p class="mini" style="margin-top:12px">الرصيد بيزيد من أوامر الإنتاج وبيقل مع كل بيع. التسوية بتستخدم للجرد والهالك.</p>`;
 ACTIONS.adjustFin = () => {
-  sheet("تسوية جرد — منتج تام", `
-    <label class="f"><span>العطر</span><select name="productId">${prodOptions()}</select></label>
+  const form = sheet("تسوية جرد — منتج تام", `
+    <label class="f"><span>العطر</span>
+      <input type="text" name="productName" list="finProdList" autocomplete="off" required placeholder="اكتب اسم العطر">
+      <datalist id="finProdList">${S.products.map(p => `<option value="${esc(p.name)}"></option>`).join("")}</datalist>
+    </label>
     <label class="f"><span>الرصيد الفعلي</span><input type="number" name="qty" value="" min="0" step="1" inputmode="numeric" required></label>
-    <label class="f"><span>السبب</span><input type="text" name="why" placeholder="جرد / هالك / مرتجع"></label>`, fd => {
-    const p = S.products.find(x => x.id === fd.get("productId")); if (!p) throw new Error("اختار العطر");
+    <label class="f"><span>السبب</span><input type="text" name="why" placeholder="جرد / هالك / مرتجع"></label>
+    <p class="hint" id="finHint"></p>`, fd => {
+    const typed = String(fd.get("productName") || "").trim();
+    if (!typed) throw new Error("اكتب اسم العطر");
     const q = Math.max(0, Math.floor(num(fd.get("qty"))));
-    log("تسوية " + p.name + ": " + numf(p.qty) + " → " + numf(q));
-    p.qty = q; persist(); closeSheet(); render(); toast("اتسوّى الرصيد");
+    const why = String(fd.get("why") || "").trim();
+    const p = findProductByName(typed);
+    if (p) {
+      log("تسوية " + p.name + ": " + numf(p.qty) + " → " + numf(q) + (why ? " — " + why : ""));
+      p.qty = q; persist(); closeSheet(); render(); toast("اتسوّى رصيد " + p.name);
+    } else {
+      const np = { id: uid("pr"), name: typed, size: "", price: 0, wsPrice: 0, packCost: 0, laborCost: 0,
+        formula: [], qty: q, cost: 0 };
+      np.cost = r2(costOf(np).total);
+      S.products.push(np);
+      log("عطر جديد من التسوية: " + typed + " — رصيد " + numf(q) + (why ? " — " + why : ""));
+      persist(); closeSheet(); render(); toast("اتضاف عطر جديد: " + typed);
+    }
   }, "حفظ");
+  const inp = form.querySelector("[name=productName]"), hint = form.querySelector("#finHint");
+  const upd = () => {
+    const t = inp.value.trim(), hit = t ? findProductByName(t) : null;
+    if (!t) { hint.textContent = "اكتب اسم العطر — لو مش موجود هيتضاف جديد بالرصيد اللي هتكتبه."; hint.style.color = "var(--muted)"; }
+    else if (hit) { hint.textContent = "موجود بالفعل: " + hit.name + " — الرصيد الحالي " + numf(hit.qty) + ". الحفظ هيعدّل رصيده."; hint.style.color = "var(--muted)"; }
+    else { hint.textContent = "عطر جديد: «" + t + "» هيتضاف بالرصيد ده، وتكمّل سعره وحجمه بعدين من «حساب التكاليف»."; hint.style.color = "var(--gold)"; }
+  };
+  inp.addEventListener("input", upd); upd();
 };
 
 /* ============================================================
@@ -2939,6 +2976,39 @@ function runSelfTest() {
     A(S.demo === false, "not demo after wipe");
     A(S._tomb["sales:" + id0] > 0, "tombstoned");
   });
+  t("stock adjustment takes a typed perfume name: existing adjusted, new one created", () => {
+    reset(); go("fin");
+    click('[data-act="adjustFin"]');
+    fill("[name=productName]", "عود ملكي 50 مل"); fill("[name=qty]", "7");
+    submit();
+    eq(S.products.find(x => x.id === "pr-royal").qty, 7, "existing perfume adjusted");
+    A($("#modal").classList.contains("hidden"), "sheet closed after adjusting");
+    const n0 = S.products.length;
+    go("fin"); click('[data-act="adjustFin"]');
+    fill("[name=productName]", "مسك الطهارة 30 مل"); fill("[name=qty]", "15");
+    submit();
+    A(S.products.length === n0 + 1, "new perfume created");
+    const np = S.products[S.products.length - 1];
+    A(np.name === "مسك الطهارة 30 مل", "name kept as typed");
+    eq(np.qty, 15, "opening balance");
+    eq(np.price, 0, "price left for later");
+    go("fin"); A($("#app").innerHTML.indexOf("مسك الطهارة 30 مل") >= 0, "shows in finished goods");
+    go("cost"); A($("#app").innerHTML.indexOf("مسك الطهارة 30 مل") >= 0, "shows in costing list");
+  });
+
+  t("adjustment matches a typed name despite alef/ta-marbuta spelling differences", () => {
+    reset(); go("fin");
+    click('[data-act="adjustFin"]');
+    fill("[name=productName]", "إكسير الليل 50 مل"); fill("[name=qty]", "4");
+    submit();
+    const n1 = S.products.length;
+    go("fin"); click('[data-act="adjustFin"]');
+    fill("[name=productName]", "  اكسير الليل   50 مل "); fill("[name=qty]", "9");
+    submit();
+    A(S.products.length === n1, "no duplicate from a spelling difference");
+    eq(S.products.find(x => x.name === "إكسير الليل 50 مل").qty, 9, "same perfume adjusted");
+  });
+
   t("every screen renders", () => {
     reset();
     ["home", "cost", "prod", "raw", "fin", "cash", "sup", "exp", "sales", "cust", "whole", "branch", "sync", "settings"].forEach(r => {
